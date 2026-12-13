@@ -3,7 +3,6 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <csignal>
 #include <cstdlib>
 #include <ctime>
@@ -279,7 +278,7 @@ static bool parseSecondsArg(const char* arg, double& out) {
 	out = tmp;
 	return true;
 }
-struct LastExcutionInfo {
+struct LastExecutionInfo {
 	std::chrono::time_point<std::chrono::steady_clock> begin;
 	std::chrono::time_point<std::chrono::steady_clock> end;
 	std::string commandOutput;
@@ -378,8 +377,7 @@ int main(int argc, char* argv[]) {
 	// std::mutex dataMutex;
 	std::atomic<bool> loopStarted{false}, manualRefreshRequested{false};
 	// std::atomic<int> lastExitCode{0};
-	std::condition_variable cv;
-	watch::Synchronized<watch::LastExcutionInfo> lastExecutionInfo;
+	watch::Synchronized<watch::LastExecutionInfo> lastExecutionInfo;
 	std::thread refreshThread([&]() {
 		while (!loopStarted.load(std::memory_order_acquire) &&
 			   stopRequested == 0) {
@@ -390,6 +388,7 @@ int main(int argc, char* argv[]) {
 		}
 		int count{1};
 		while (stopRequested == 0) {
+			manualRefreshRequested.store(false, std::memory_order_release);
 			auto begin = std::chrono::steady_clock::now();
 			auto result = watch::executeInShell(command, shellType);
 			auto finish = std::chrono::steady_clock::now();
@@ -406,10 +405,15 @@ int main(int argc, char* argv[]) {
 			if (enableBeep && result.exitCode != 0) {
 				std::cout << '\a' << std::flush;
 			}
-			if (isPrecise) {
-				std::this_thread::sleep_until(start + interval * count);
-			} else {
-				std::this_thread::sleep_for(interval);
+			// Wait for the next tick, but wake up early if the user asks for an
+			// immediate refresh with Space. A condition variable cannot be used
+			// here because Synchronized owns its own mutex, so poll in slices.
+			const auto deadline =
+				isPrecise ? start + interval * count
+						  : std::chrono::steady_clock::now() + interval;
+			while (stopRequested == 0 && std::chrono::steady_clock::now() < deadline) {
+				if (manualRefreshRequested.load(std::memory_order_acquire)) break;
+				std::this_thread::sleep_for(10ms);
 			}
 			++count;
 		}
