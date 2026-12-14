@@ -34,6 +34,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <sys/wait.h>
 #endif
 #ifdef _WIN32
 #include <mmsystem.h>
@@ -224,9 +226,22 @@ ExecuteResult execute(const std::string &command) {
 		result.output += buffer;
 	}
 #ifdef _WIN32
+	// _pclose already returns the exit code of the child process.
 	result.exitCode = _pclose(pipe);
 #else
-	result.exitCode = pclose(pipe);
+	// pclose returns a wait status, not an exit code: the code sits in the
+	// upper byte, so `sh -c "exit 3"` would otherwise be reported as 768.
+	const int status = pclose(pipe);
+	if (status == -1) {
+		result.exitCode = -1;
+	} else if (WIFEXITED(status)) {
+		result.exitCode = WEXITSTATUS(status);
+	} else if (WIFSIGNALED(status)) {
+		// Follow the shell convention of reporting a signal death as 128 + n.
+		result.exitCode = 128 + WTERMSIG(status);
+	} else {
+		result.exitCode = status;
+	}
 #endif
 	return result;
 }
@@ -355,7 +370,6 @@ int main(int argc, char* argv[]) {
 	}
 
 	const watch::ShellType shellType = watch::detectShell();
-	std::println("Shell type: {}", static_cast<int>(shellType));
 
 	const std::string command{watch::joinArguments(
 		static_cast<int>(commandTokens.size()),
@@ -371,8 +385,16 @@ int main(int argc, char* argv[]) {
 		std::atexit([]() { timeEndPeriod(1); });
 	}
 #endif
-	static std::sig_atomic_t stopRequested = 0;
-	std::signal(SIGINT, [](int) { stopRequested = 1; });
+	// sig_atomic_t is only atomic with respect to signal delivery, not across
+	// threads: the refresh thread, the renderer and the event handler all touch
+	// this flag. std::atomic<bool> is lock-free on every platform we target, so
+	// it stays usable from the SIGINT handler.
+	static_assert(std::atomic<bool>::is_always_lock_free,
+				  "stopRequested must be lock-free to be set from a signal handler");
+	static std::atomic<bool> stopRequested{false};
+	std::signal(SIGINT, [](int) {
+		stopRequested.store(true, std::memory_order_relaxed);
+	});
 	auto screen = ScreenInteractive::Fullscreen();
 	// std::mutex dataMutex;
 	std::atomic<bool> loopStarted{false}, manualRefreshRequested{false};
@@ -380,14 +402,14 @@ int main(int argc, char* argv[]) {
 	watch::Synchronized<watch::LastExecutionInfo> lastExecutionInfo;
 	std::thread refreshThread([&]() {
 		while (!loopStarted.load(std::memory_order_acquire) &&
-			   stopRequested == 0) {
+			   !stopRequested.load(std::memory_order_acquire)) {
 			std::this_thread::sleep_for(1ms);
 		}
-		if (stopRequested) {
+		if (stopRequested.load(std::memory_order_acquire)) {
 			screen.ExitLoopClosure()();
 		}
 		int count{1};
-		while (stopRequested == 0) {
+		while (!stopRequested.load(std::memory_order_acquire)) {
 			manualRefreshRequested.store(false, std::memory_order_release);
 			auto begin = std::chrono::steady_clock::now();
 			auto result = watch::executeInShell(command, shellType);
@@ -411,7 +433,8 @@ int main(int argc, char* argv[]) {
 			const auto deadline =
 				isPrecise ? start + interval * count
 						  : std::chrono::steady_clock::now() + interval;
-			while (stopRequested == 0 && std::chrono::steady_clock::now() < deadline) {
+			while (!stopRequested.load(std::memory_order_acquire) &&
+				   std::chrono::steady_clock::now() < deadline) {
 				if (manualRefreshRequested.load(std::memory_order_acquire)) break;
 				std::this_thread::sleep_for(10ms);
 			}
@@ -421,7 +444,7 @@ int main(int argc, char* argv[]) {
 	});
 	screen.Loop(CatchEvent(
 		Renderer([&]() {
-			if (stopRequested) {
+			if (stopRequested.load(std::memory_order_acquire)) {
 				screen.ExitLoopClosure()();
 				return separatorEmpty();
 			}
@@ -461,7 +484,7 @@ int main(int argc, char* argv[]) {
 		}),
 		[&](Event event) {
 			if (event == Event::Character('q')) {
-				stopRequested = true;
+				stopRequested.store(true, std::memory_order_relaxed);
 				return true;
 			}
 			if (event == Event::Character(' ')) {
@@ -469,7 +492,7 @@ int main(int argc, char* argv[]) {
 				return true;
 			}
 			if (event == Event::Escape) {
-				stopRequested = true;
+				stopRequested.store(true, std::memory_order_relaxed);
 				return true;
 			}
 			return false;
